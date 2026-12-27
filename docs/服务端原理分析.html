@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>煲仔饭服务端原理分析</title>
+<style>
+  @page { size: A4; margin: 18mm 15mm 16mm 15mm; }
+  * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    font-size: 10.5pt; line-height: 1.75; color: #24292f; margin: 0;
+  }
+  h1 { font-size: 22pt; margin: 0 0 4px 0; color: #07a653; letter-spacing: 1px; }
+  .subtitle { color: #666; font-size: 10pt; margin-bottom: 6px; }
+  .meta { color: #888; font-size: 9pt; border-bottom: 2px solid #07c160; padding-bottom: 14px; margin-bottom: 20px; }
+  h2 {
+    font-size: 14.5pt; color: #0b7a44; margin: 24px 0 10px 0; padding: 4px 0 4px 10px;
+    border-left: 5px solid #07c160; background: #f2fbf6; page-break-after: avoid;
+  }
+  h3 { font-size: 11.5pt; color: #1f5f3f; margin: 16px 0 8px 0; page-break-after: avoid; }
+  p { margin: 7px 0; }
+  ul, ol { margin: 6px 0 10px 0; padding-left: 24px; }
+  li { margin: 3px 0; }
+  code {
+    font-family: Consolas, "Courier New", monospace; font-size: 9.2pt;
+    background: #f3f4f6; padding: 1px 5px; border-radius: 3px; color: #c7254e;
+  }
+  pre {
+    font-family: Consolas, "Courier New", monospace; font-size: 8.8pt; line-height: 1.5;
+    background: #f6f8fa; border: 1px solid #e1e4e8; border-radius: 6px;
+    padding: 10px 14px; margin: 10px 0; white-space: pre-wrap; color: #24292f;
+    page-break-inside: avoid;
+  }
+  pre code { background: transparent; padding: 0; color: inherit; font-size: inherit; }
+  table {
+    border-collapse: collapse; width: 100%; margin: 10px 0 14px 0; font-size: 9.3pt;
+    page-break-inside: avoid;
+  }
+  th, td { border: 1px solid #d0d7de; padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #eaf7ef; color: #0b6b3c; font-weight: 600; }
+  tr:nth-child(even) td { background: #fafcfb; }
+  strong { color: #111; }
+  .note {
+    background: #fff8e6; border: 1px solid #f0d58c; border-radius: 6px;
+    padding: 8px 12px; margin: 10px 0; font-size: 9.5pt; page-break-inside: avoid;
+  }
+  .footer { margin-top: 28px; padding-top: 10px; border-top: 1px solid #ddd; color: #999; font-size: 8.5pt; text-align: center; }
+</style>
+</head>
+<body>
+
+<h1>煲仔饭服务端原理分析</h1>
+<div class="subtitle">C#（.NET 11 + ASP.NET Core Minimal API + SQLite）测试版服务端</div>
+<div class="meta">项目：my/server　｜　文档日期：2026-12-21　｜　对应代码：Program.cs / Db.cs / WsHub.cs / Models.cs / PasswordHasher.cs</div>
+
+<p>下面按“请求怎么进来、数据存哪、消息怎么实时送达”把 <code>my/server</code> 的原理过一遍。代码量很小，一共 5 个 C# 文件：<code>Program.cs</code>、<code>Db.cs</code>、<code>WsHub.cs</code>、<code>Models.cs</code>、<code>PasswordHasher.cs</code>。</p>
+
+<h2>整体结构</h2>
+<pre><code>Flutter 客户端 (Windows / Android)
+   │
+   ├── HTTP REST (/api/...)   ──► Kestrel ──► Program.cs 各路由 ──► Db.cs ──► SQLite (chat.db)
+   │      带 Authorization: Bearer &lt;token&gt;
+   │
+   └── WebSocket (/ws?token=) ──► Kestrel ──► WsHub（内存里的在线连接表）
+                                                ▲
+                                                └── 发消息/已读时，由接口处理函数主动推送</code></pre>
+<ul>
+  <li>技术栈：.NET 11 + ASP.NET Core Minimal API（<code>BaozaifanServer.csproj</code> 只有一个 NuGet 包 <code>Microsoft.Data.Sqlite 11.0.1</code>，其余全是框架自带）。</li>
+  <li>单进程、单端口（默认 <code>0.0.0.0:5000</code>），同一个端口同时承载 HTTP 和 WebSocket（Kestrel 自动按 <code>Upgrade: websocket</code> 分流）。</li>
+  <li>数据全在 SQLite 文件里；实时连接表在内存里，所以服务端重启后客户端需要重连（客户端 <code>ws_client.dart</code> 有 1/2/4/8/10 秒退避重连）。</li>
+</ul>
+
+<h2>1. 启动流程（Program.cs:7-15, 219）</h2>
+<pre><code>var builder = WebApplication.CreateBuilder(args);
+string urls = Environment.GetEnvironmentVariable("BAOZAIFAN_URLS") ?? "http://0.0.0.0:5000";
+builder.WebHost.UseUrls(urls);
+var app = builder.Build();
+Db.Init();                 // 建目录、建库、建表
+var hub = new WsHub();     // 进程内单例（闭包捕获，各路由共享）
+app.UseWebSockets();
+... 注册路由 ...
+app.Run();                 // 启动 Kestrel，阻塞直到退出</code></pre>
+<p><code>Db.Init()</code> 默认把库建在 <code>AppContext.BaseDirectory/data/chat.db</code>（即 <code>bin/Debug/net11.0/data/chat.db</code>），也可以用 <code>BAOZAIFAN_DB</code> 指定路径。</p>
+
+<h2>2. 数据库设计（Db.cs:24-76）</h2>
+<p>三张表：</p>
+<table>
+  <tr><th>表</th><th>字段</th><th>作用</th></tr>
+  <tr><td><code>users</code></td><td><code>id</code>, <code>username</code>(唯一、忽略大小写), <code>nickname</code>, <code>password_hash</code>, <code>salt</code>, <code>created_at</code></td><td>用户</td></tr>
+  <tr><td><code>sessions</code></td><td><code>token</code>(主键), <code>user_id</code>, <code>created_at</code>, <code>expires_at</code></td><td>登录会话，30 天过期</td></tr>
+  <tr><td><code>messages</code></td><td><code>id</code>(自增), <code>from_user_id</code>, <code>to_user_id</code>, <code>content</code>, <code>created_at</code>(Unix 毫秒), <code>is_read</code></td><td>消息（单聊双方共用一条记录）</td></tr>
+</table>
+<p>两个索引对应两条核心查询：</p>
+<ul>
+  <li><code>idx_messages_pair(from_user_id, to_user_id, id)</code>：按两人关系取历史消息 / 取最后一条；</li>
+  <li><code>idx_messages_inbox(to_user_id, is_read)</code>：算未读数。</li>
+</ul>
+<p>连接策略：<strong>每次数据库操作 <code>new SqliteConnection</code> 打开、用完即关</strong>（<code>Db.Open()</code>），打开后立刻执行：</p>
+<pre><code>PRAGMA journal_mode=WAL;      -- 读写不互相阻塞（读旧快照，写追加 WAL 日志）
+PRAGMA busy_timeout=3000;     -- 写锁冲突时最多等 3 秒再报错</code></pre>
+<p>所有 SQL 都是参数化手写（<code>@me</code>、<code>@peer</code> 等），没有 ORM，也没有字符串拼接，避免 SQL 注入。</p>
+<p>SQLite 同一时刻只允许一个写者；WAL 让“读”不挡“写”，<code>busy_timeout</code> 缓解并发写的 <code>SQLITE_BUSY</code>。对试水版完全够用，量大了要换 PostgreSQL/MySQL。</p>
+
+<h2>3. 账号与认证原理</h2>
+<h3>口令存储（PasswordHasher.cs）</h3>
+<ul>
+  <li>注册时生成 16 字节随机盐，用 PBKDF2-HMAC-SHA256 迭代 10 万次派生 32 字节哈希，盐和哈希分别 Base64 存在 <code>users</code> 表。</li>
+  <li>登录时重新算一遍，用 <code>CryptographicOperations.FixedTimeEquals</code> 做常量时间比较，防时序攻击。</li>
+  <li>数据库里没有明文密码。</li>
+</ul>
+<h3>会话 token（Db.cs:158-199）</h3>
+<ul>
+  <li>登录/注册成功后生成 32 字节密码学随机数，转成 64 位十六进制字符串作为 token，连同 <code>user_id</code>、过期时间（当前时间 + 30 天）写入 <code>sessions</code> 表。</li>
+  <li>客户端把 token 存在本地 <code>session.json</code>，之后每个请求带请求头 <code>Authorization: Bearer &lt;token&gt;</code>。</li>
+  <li>服务端每个受限接口先调用 <code>Auth(ctx)</code>（<code>Program.cs:17-21</code>）：找到 token → 查 sessions join users → 检查 <code>expires_at &gt; 现在</code>，成功才拿到 <code>UserRow</code>；否则返回 401。</li>
+  <li>退出登录就是 <code>DELETE FROM sessions WHERE token=...</code>。没有用 JWT，好处是<strong>可以随时吊销、实现简单</strong>；代价是每个请求多一次 SQLite 查询，而且 token 明文存在库里。</li>
+</ul>
+
+<h2>4. REST 接口清单（Program.cs）</h2>
+<table>
+  <tr><th>行号</th><th>方法 &amp; 路径</th><th>做什么</th></tr>
+  <tr><td>26</td><td><code>GET /api/health</code></td><td>健康检查</td></tr>
+  <tr><td>30</td><td><code>POST /api/auth/register</code></td><td>校验用户名/密码、建用户、返回 <code>{token,user}</code></td></tr>
+  <tr><td>56</td><td><code>POST /api/auth/login</code></td><td>查用户、验口令、建 session</td></tr>
+  <tr><td>71</td><td><code>POST /api/auth/logout</code></td><td>删 session</td></tr>
+  <tr><td>79</td><td><code>GET /api/me</code></td><td>当前用户</td></tr>
+  <tr><td>87</td><td><code>GET /api/users/search?q=</code></td><td><code>username LIKE %q% OR nickname LIKE %q%</code>，排除自己，最多 30 条</td></tr>
+  <tr><td>98</td><td><code>GET /api/conversations</code></td><td>会话列表（对端、最后一条消息、未读数）</td></tr>
+  <tr><td>105</td><td><code>GET /api/messages?peerId&amp;beforeId&amp;limit</code></td><td>两人历史消息，游标分页（<code>beforeId</code>），取最近 N 条后反转成升序返回</td></tr>
+  <tr><td>116</td><td><code>POST /api/messages</code></td><td>发消息</td></tr>
+  <tr><td>136</td><td><code>POST /api/messages/read</code></td><td>把对方发给我的未读全部标已读</td></tr>
+  <tr><td>156</td><td><code>/ws</code></td><td>WebSocket 长连接</td></tr>
+</table>
+<p>请求/应答都是 JSON（ASP.NET Core Web 默认 camelCase），错误统一返回 <code>{code, message}</code> + HTTP 状态码。</p>
+
+<h2>5. 核心流程：A 给 B 发一条消息</h2>
+<p>以 <code>alice(id=1)</code> 发给 <code>bob(id=2)</code> 为例，串起整个服务端：</p>
+<ol>
+  <li><strong>发送（HTTP，Program.cs:116-134）</strong>
+    <ul>
+      <li>客户端 <code>POST /api/messages</code>，带 <code>Bearer aliceToken</code>，body <code>{"toUserId":2,"content":"hello"}</code>。</li>
+      <li><code>Auth</code> 得到 alice → 校验内容非空、≤5000 字、不是发给自己、接收人存在。</li>
+      <li><code>Db.InsertMessage</code> 执行 <code>INSERT INTO messages ...</code>，发消息时 <code>is_read=0</code>，拿到自增 <code>id</code> 和服务器时间戳。</li>
+      <li>调 <code>hub.BroadcastAsync([2, 1], {type:"message", data: msg})</code>：<strong>同时推给接收方和发送方的所有在线连接</strong>（发送方的其他设备也能同步看到，比如 PC 发的手机也能收到）。</li>
+      <li>再通过 HTTP 应答把这条消息返回给发送方。</li>
+    </ul>
+  </li>
+  <li><strong>接收（WebSocket 推送）</strong>
+    <ul>
+      <li>bob 的客户端在 <code>/ws</code> 上收到 <code>{"type":"message","data":{...}}</code>，加入本地消息列表、刷新会话列表。</li>
+      <li>如果 bob 正开着和 alice 的聊天窗，客户端自动调 <code>POST /api/messages/read</code>。</li>
+    </ul>
+  </li>
+  <li><strong>已读回执</strong>
+    <ul>
+      <li>服务端执行 <code>UPDATE messages SET is_read=1 WHERE to_user_id=bob AND from_user_id=alice AND is_read=0</code>。</li>
+      <li>如果确实改了行，就通过 hub 给 alice 推 <code>{type:"read", data:{readerId:2, peerId:1}}</code>。</li>
+      <li>alice 客户端收到后把自己发给 bob 的消息标成「已读」。</li>
+    </ul>
+  </li>
+  <li><strong>幂等</strong>：alice 的客户端通过 HTTP 拿到了消息，同时也会从 WS 收到自己那条推送，客户端按消息 <code>id</code> 去重（<code>app_state.dart</code> 的 <code>_appendMessage</code>）。</li>
+  <li><strong>离线情况</strong>：bob 不在线时 WS 推送直接跳过（hub 里没这个连接），但消息已经落库；bob 上线后打开会话/刷新会话列表，从 <code>GET /api/messages</code> 和 <code>GET /api/conversations</code> 看到。</li>
+</ol>
+
+<h2>6. 会话列表与未读数（Db.cs:259-320）</h2>
+<p><code>GetConversations(me)</code> 分三步查询拼结果：</p>
+<ol>
+  <li>每个对端的最后一条消息：子查询按“对端”分组取 <code>MAX(id)</code>，再 join 回 <code>messages</code> 拿整行，按 id 倒序。</li>
+  <li>未读数：<code>SELECT from_user_id, COUNT(*) ... WHERE to_user_id=@me AND is_read=0 GROUP BY from_user_id</code>。</li>
+  <li>逐个 <code>FindUserById</code> 补上昵称等信息（典型 N+1，试水版会话数量小没问题，正式版应改成 JOIN）。</li>
+</ol>
+<p>历史消息查询（<code>GetMessages</code>）用 <code>(from=me AND to=peer) OR (from=peer AND to=me)</code>，加 <code>id &lt; beforeId</code> 条件倒序取 <code>limit</code> 条，再反转成升序给客户端。</p>
+
+<h2>7. WebSocket 实时推送原理（WsHub.cs + Program.cs:156-217）</h2>
+<ul>
+  <li><strong>握手</strong>：客户端连 <code>ws://host:5000/ws?token=&lt;token&gt;</code>。服务端先用同一个 token 查 <code>FindUserByToken</code>，无效直接 401，有效才 <code>AcceptWebSocketAsync()</code> 升级。</li>
+  <li><strong>在线连接表</strong>（<code>WsHub._clients</code>）：
+    <pre><code>ConcurrentDictionary&lt;long userId, ConcurrentDictionary&lt;WsClient, byte&gt;&gt;</code></pre>
+    一个用户可以有多个连接（PC + 手机），所以值是集合；<code>WsClient</code> 包装 <code>WebSocket</code>，并带一个 <code>SemaphoreSlim(1,1)</code>。</li>
+  <li><strong>为什么要 SendLock</strong>：<code>WebSocket.SendAsync</code> 不允许同一个 socket 并发发送。推送可能来自不同的 HTTP 请求线程，所以每条连接用信号量把发送串行化。</li>
+  <li><strong>接收循环</strong>：每个连接一个 <code>while</code> 循环 <code>ReceiveAsync</code>，目前只处理客户端发来的 <code>{"type":"ping"}</code> 回 <code>{"type":"pong"}</code>；连接断开或异常时进 <code>finally</code> 从表里移除。</li>
+  <li><strong>推送</strong>：<code>BroadcastAsync</code> 把对象序列化成 JSON，遍历目标用户的所有连接并发送；发送失败不抛异常（对端接收循环会负责清理）。</li>
+  <li><strong>客户端心跳与重连</strong>：客户端每 20 秒发一次 <code>ping</code> 保活（防 NAT/代理断空闲连接）；连接断了按 1/2/4/8/10 秒退避重连；会话列表页每 15 秒兜底刷新一次，所以即使 WS 短暂断开也不会漏消息。</li>
+</ul>
+
+<h2>8. 并发模型小结</h2>
+<ul>
+  <li>Kestrel 用 .NET 线程池处理 HTTP 请求；每个请求的数据库操作是独立连接、同步 SQLite 调用；WS 接收循环是异步 <code>await</code>，不占线程。</li>
+  <li>进程内共享状态只有 <code>WsHub</code>（线程安全字典）和 SQLite 文件。</li>
+  <li><strong>单实例限制</strong>：在线连接表在内存里，不能直接水平扩多个服务端进程；以后多实例需要引入 Redis 之类的共享在线表/发布订阅。</li>
+  <li>写入路径：SQLite 单写者，靠 WAL + busy_timeout 撑小并发；将来消息量大了迁 PostgreSQL/MySQL。</li>
+</ul>
+
+<h2>9. 与 Flamingo 原服务端的差别</h2>
+<table>
+  <tr><th></th><th>Flamingo 原服务端</th><th>我们的 my/server</th></tr>
+  <tr><td>传输</td><td>自定义 v2 二进制帧（24 字节头 + JSON + zlib + X25519/XChaCha20-Poly1305 加密）</td><td>标准 HTTP REST + WebSocket JSON，明文</td></tr>
+  <tr><td>网络层</td><td>自研 Muduo 风格多 Reactor（C++11）</td><td>ASP.NET Core Kestrel 自带</td></tr>
+  <tr><td>模块</td><td>chatserver/fileserver/imgserver 三进程</td><td>单进程</td></tr>
+  <tr><td>数据库</td><td>MySQL / SQLite 双后端 + 手写 DB 抽象层</td><td>SQLite（Microsoft.Data.Sqlite）</td></tr>
+  <tr><td>功能</td><td>群、文件、音视频、机器人等一大堆</td><td>只做单聊最小闭环</td></tr>
+</table>
+
+<h2>10. 目前的短板（也是后续改造点）</h2>
+<ul>
+  <li><strong>没有 HTTPS/TLS</strong>：token 和消息明文传输，只能在局域网/本机试玩；正式用可在前面挂 Nginx/Caddy 或给 Kestrel 配证书。</li>
+  <li><strong>无频率限制/防爆破</strong>：登录接口没有限流、没有多次失败锁定。</li>
+  <li><strong>token 明文存库</strong>：库泄露即会话泄露；正式版可存 token 哈希或改短有效期 + 刷新 token。</li>
+  <li><strong>消息可靠性</strong>：发送靠 HTTP 应答，无客户端消息 ID 幂等/重发（网络超时重试会重复插入）；也没有服务端投递回执队列。</li>
+  <li><strong>历史分页</strong>：服务端支持 <code>beforeId</code>，客户端界面还没做加载更早消息。</li>
+  <li><strong>N+1 查询</strong>、<strong>单进程/单写库</strong>：规模变大时再优化。</li>
+</ul>
+<p>想继续加功能的话，基本套路就是：<code>Db.cs</code> 加表和查询 → <code>Program.cs</code> 加路由（先 <code>Auth(ctx)</code>）→ 需要实时就调 <code>hub</code> 推送 → Flutter 里 <code>api.dart</code>/<code>app_state.dart</code> 加方法和界面。</p>
+
+<div class="footer">煲仔饭 · 试水版 v0.1 · 服务端原理分析</div>
+</body>
+</html>

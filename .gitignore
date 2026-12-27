@@ -1,0 +1,90 @@
+# ==================== 操作系统 / 编辑器 ====================
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vs/
+.vscode/
+*.iml
+*.ipr
+*.iws
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.swp
+*.tmp
+
+# ==================== 日志 / 临时文件 ====================
+*.log
+*.tlog
+*.lastbuild
+*.cache
+
+# ==================== 密钥 / 证书 / 本地数据库（绝对不要上传！） ====================
+msg.key
+*.pfx
+*.p12
+*.pem
+*.key
+*.jks
+*.keystore
+key.properties
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# ==================== C# 服务端（my/server） ====================
+server/bin/
+server/obj/
+server/data/
+bin/
+obj/
+TestResults/
+*.nupkg
+*.sln.docstates
+
+# ==================== Flutter 客户端（my/app） ====================
+.dart_tool/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub/
+.pub-cache/
+coverage/
+doc/api/
+.widget_preview/
+app.env
+
+# Windows 桌面构建产物 / 缓存
+windows/flutter/ephemeral/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.obj
+x64/
+x86/
+
+# Android 构建产物 / 本机配置 / 签名文件
+android/.gradle/
+android/.cxx/
+android/local.properties
+android/key.properties
+android/**/key.properties
+android/**/*.keystore
+android/**/*.jks
+android/gradlew
+android/gradlew.bat
+android/captures/
+GeneratedPluginRegistrant.java
+
+# 安装包（体积大，用 Release 单独分发，不进 Git）
+*.apk
+*.aab
+*.ipa
